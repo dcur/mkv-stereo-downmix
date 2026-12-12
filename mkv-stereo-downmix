@@ -1,0 +1,548 @@
+#!/usr/bin/env bash
+# mkv-stereo-downmix — mix 5.1 or 7.1 audio into a lossless 48 kHz, 16-bit PCM stereo track.
+#
+# Copies the first video track and selected original audio without re-encoding.
+# The new copy omits ALL subtitles (including forced subtitles) and attachments.
+# The input is never modified. Run as a normal user with write access to the output folder.
+#
+# Needs: Bash, GNU coreutils, awk, grep, sed, ffmpeg, ffprobe, mkvmerge and jq.
+# Optional playback guard: curl, Docker CLI, procps and a local Plex container.
+#
+# Usage:
+#   mkv-stereo-downmix [options] INPUT.mkv
+#
+# Options:
+#   --lang CODE         Language of the source track and of the original audio to keep (default: eng)
+#   --audio-track ID    mkvmerge track ID of the surround track to make the stereo from (default: auto-pick)
+#   --keep-all-audio    Keep every original audio track (default: only --lang tracks)
+#   --fold NAME         auto (default), standard (Lo/Ro) or custom; independent of --mode
+#   --front PCT         Custom left/right front weight (default: 100)
+#   --centre PCT        Custom centre weight per side (default: about 70.8)
+#   --surround PCT      Custom left/right surround weight (default: 100)
+#   --rear PCT          Custom 7.1 rear weight on the same side (default: about 87.1)
+#   --rear-cross PCT    Custom 7.1 rear weight on the opposite side (default: about 49)
+#   --lfe [PCT]         Bare: add LFE at 0.125 per side. With PCT: custom weight (default: off)
+#                       Weights are 0-100% before 6 dB attenuation and imply --fold custom.
+#   --mode NAME         off (default), light, standard or wide: see "Modes" below
+#   --curve L,B,T,W     A mode of your own: most lift, bottom and top of the untouched zone, width of
+#                       the 2:1 cut, in dB relative to the dialogue level (standard is 6,0,5,10)
+#   --dialogue-level N  Dialogue level in LUFS for the mode (default: measured from the film)
+#   --label TEXT        Version label appended to the file name (default: "Stereo Lossless")
+#   --out-dir DIR       Where to write the result (default: the input's folder)
+#   --work-dir DIR      Scratch space for the temporary audio file (default: /var/tmp)
+#   --pause-for-plex    Pause processing during playback on a local Plex server (Docker)
+#   --dry-run           Show the plan and exit without writing anything
+#
+# Stereo mix:
+#   auto: use TrueHD decoder stereo when available, otherwise use the manual mix below.
+#   custom: start with front + centre at -3 dB + surround on each side, LFE dropped.
+#     7.1 rears contribute at -1.2 dB same side and -6.2 dB opposite. Each weight is independent.
+#   standard: conventional Lo/Ro, with surrounds and their rear contributions reduced by 3 dB.
+#   All manual mixes reserve 6 dB of headroom. Only auto uses decoder stereo.
+#   If the result would clip, the whole film is turned down by one fixed amount.
+#   Output is 48 kHz, 16-bit with triangular dither.
+#
+# Modes (compression after the fold; the same gain on both sides, so the mix itself never shifts):
+#   Every moment is turned up or down by how loud it is against the film's dialogue level.
+#   Quieter than the untouched zone: lifted at 2:1, up to the most lift. Inside it: untouched.
+#   Louder: cut at 2:1 for the given width, then held (20:1).
+#     light     lift up to 6 dB below -10; untouched -10..+10; cut +10..+20   (Dolby "Film Light")
+#     standard  lift up to 6 dB below   0; untouched   0..+5;  cut  +5..+15   (Dolby "Film Standard")
+#     wide      lift up to 6 dB below   0; untouched   0..+10; held above +10 (ours)
+#   The curves of light and standard are Dolby's published profiles (A Guide to Dolby Metadata).
+#   Ours, not Dolby's: the level is the K-weighted (ITU-R BS.1770) loudness of the stereo mix
+#   smoothed over 50 ms; the gain moves down in 20 ms and back up in 800 ms; the dialogue level
+#   is the loudness of the centre channel as it sits in the mix, over the whole film.
+#
+# Environment:
+#   PSL_PAD_COPIES (default 0): that many extra copies of the stereo track are added at the end
+#     of the file. Play Version in the Plex app shows only resolution and bitrate, so this is how builds
+#     of one film in different modes are told apart there. A later build drops the copies.
+#   PSL_PLEX_CONTAINER (default plex): container name for --pause-for-plex.
+#   PSL_POLL_S (default 10): seconds between playback checks.
+
+set -euo pipefail
+# Keep decimal points consistent in measurements without changing filename encoding.
+unset LC_ALL
+export LC_NUMERIC=C
+
+LANG_CODE="eng"
+AUDIO_TRACK=""
+KEEP_ALL=0
+LABEL="Stereo Lossless"
+OUT_DIR=""
+WORK_BASE="/var/tmp"
+DRY_RUN=0
+PAUSE_FOR_PLAYBACK=0
+PLEX_CONTAINER="${PSL_PLEX_CONTAINER:-plex}"
+POLL_S="${PSL_POLL_S:-10}"
+PAD_COPIES="${PSL_PAD_COPIES:-0}"
+FOLD=""
+# Manual coefficients include 6 dB of headroom. Keep the original precision for auto.
+FULL_GAIN="0.501187"
+FRONT="$FULL_GAIN"
+WC="0.354813"
+SURROUND="$FULL_GAIN"
+WRS="0.436516"
+WRO="0.245471"
+CUSTOM_WEIGHTS=0
+REAR_OVERRIDE=0
+LFE=0
+LFE_GAIN="0"
+MODE="off"
+CURVE=""
+DIALOGUE=""
+# Smoothing per sample at 48 kHz, 1-exp(-1/(48000*t)): level 50 ms, gain down 20 ms, gain up 800 ms.
+LEVEL_COEF="0.00041658"; DOWN_COEF="0.00104112"; UP_COEF="0.0000260413"
+MIX_NAME="Stereo true mix"
+PEAK_CEILING_DB="-0.1"
+MAX_GAP_S="1.0"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lang) LANG_CODE="$2"; shift 2 ;;
+    --audio-track) AUDIO_TRACK="$2"; shift 2 ;;
+    --keep-all-audio) KEEP_ALL=1; shift ;;
+    --fold)
+      case "${2:-}" in
+        auto|standard|custom) FOLD="$2" ;;
+        *) die "--fold requires auto, standard or custom" ;;
+      esac
+      shift 2 ;;
+    --front|--centre|--surround|--rear|--rear-cross|--lfe)
+      # A bare --lfe can precede another option or the final input path.
+      if [[ "$1" == --lfe && ( $# -lt 3 || "$2" == --* || "$2" == -h ) ]]; then
+        LFE_GAIN="0.125"
+        shift
+        continue
+      fi
+      [[ "${2:-}" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$1 requires a percentage from 0 to 100"
+      gain=$(awk -v p="$2" -v full="$FULL_GAIN" 'BEGIN {
+        if (p > 100) exit 1
+        g=sprintf("%.9f", p * full / 100)
+        sub(/\.?0+$/, "", g)
+        print g
+      }') \
+        || die "$1 requires a percentage from 0 to 100"
+      case "$1" in
+        --front) FRONT="$gain" ;;
+        --centre) WC="$gain" ;;
+        --surround) SURROUND="$gain" ;;
+        --rear) WRS="$gain"; REAR_OVERRIDE=1 ;;
+        --rear-cross) WRO="$gain"; REAR_OVERRIDE=1 ;;
+        --lfe) LFE_GAIN="$gain" ;;
+      esac
+      CUSTOM_WEIGHTS=1
+      shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --curve) CURVE="$2"; shift 2 ;;
+    --dialogue-level) DIALOGUE="$2"; shift 2 ;;
+    --label) LABEL="$2"; shift 2 ;;
+    --out-dir) OUT_DIR="$2"; shift 2 ;;
+    --work-dir) WORK_BASE="$2"; shift 2 ;;
+    --pause-for-plex) PAUSE_FOR_PLAYBACK=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) awk 'NR>1 && /^#/{print; next} NR>1{exit}' "$0"; exit 0 ;;
+    --) shift; break ;;
+    -*) die "unknown option: $1" ;;
+    *) break ;;
+  esac
+done
+
+if [ "$CUSTOM_WEIGHTS" -eq 1 ]; then
+  [[ -z "$FOLD" || "$FOLD" == custom ]] || die "channel percentages require --fold custom"
+  FOLD=custom
+fi
+FOLD=${FOLD:-auto}
+if [ "$FOLD" = standard ]; then
+  # Reduce the entire surround pair by 3 dB after folding 7.1 rears into it.
+  SURROUND="0.354813"
+  WRS="0.309030"
+  WRO="0.173780"
+fi
+if [ "$LFE_GAIN" != 0 ]; then LFE=1; fi
+
+case "$MODE" in
+  off) PRESET="" ;;
+  light) PRESET="6,-10,10,10" ;;
+  standard) PRESET="6,0,5,10" ;;
+  wide) PRESET="6,0,10,0" ;;
+  *) die "unknown mode: $MODE (off, light, standard, wide)" ;;
+esac
+if [ -n "$CURVE" ]; then
+  [ "$MODE" = "off" ] || die "give --mode or --curve, not both"
+  MODE_LABEL="custom curve ${CURVE//,//}"
+else
+  CURVE="$PRESET"
+  MODE_LABEL="$MODE mode"
+fi
+NUM='-?[0-9]+(\.[0-9]+)?'
+if [ -n "$CURVE" ]; then
+  [[ "$CURVE" =~ ^$NUM,$NUM,$NUM,$NUM$ ]] || die "--curve takes four numbers: LIFT,BOTTOM,TOP,WIDTH"
+  IFS=',' read -r C_LIFT C_BOT C_TOP C_WIDTH <<<"$CURVE"
+  awk -v l="$C_LIFT" -v b="$C_BOT" -v t="$C_TOP" -v w="$C_WIDTH" 'BEGIN{exit !(l>=0 && w>=0 && t>=b)}' \
+    || die "--curve: LIFT and WIDTH must not be negative, and TOP must not be below BOTTOM"
+fi
+if [ -n "$DIALOGUE" ]; then
+  [ -n "$CURVE" ] || die "--dialogue-level only applies with --mode or --curve"
+  [[ "$DIALOGUE" =~ ^$NUM$ ]] || die "--dialogue-level takes a number in LUFS"
+fi
+[[ "$PAD_COPIES" =~ ^[0-9]+$ ]] || die "PSL_PAD_COPIES takes a whole number"
+
+mode_graph() {
+  # $1 = dialogue level in LUFS. Channels 0,1 are the mix; 2,3 its K-weighted copy (level only).
+  # ld(2) smoothed power, ld(3) level relative to dialogue, ld(5) wanted gain, ld(4) applied gain (dB).
+  local lift="if(lt(ld(3),($C_BOT)-2*($C_LIFT)),($C_LIFT),if(lt(ld(3),($C_BOT)),(($C_BOT)-ld(3))/2,0))"
+  local cut="if(lte(ld(3),($C_TOP)),0,if(lte(ld(3),($C_TOP)+($C_WIDTH)),-(ld(3)-($C_TOP))/2,-($C_WIDTH)/2-(ld(3)-($C_TOP)-($C_WIDTH))*0.95))"
+  local e="st(1,val(2)*val(2)+val(3)*val(3));st(2,ld(2)+$LEVEL_COEF*(ld(1)-ld(2)));st(3,-0.691+10*log(ld(2)+1e-12)/log(10)-($1));st(5,$lift+$cut);st(4,ld(4)+if(lt(ld(5),ld(4)),$DOWN_COEF,$UP_COEF)*(ld(5)-ld(4)));"
+  echo "asplit[d][k];[k]highshelf=f=1681.97:g=4:t=q:w=0.7072,highpass=f=38.135:t=q:w=0.5003:p=2[kw];[d][kw]amerge=inputs=2,aeval=exprs='${e}val(0)*exp(ld(4)*0.115129255)|${e}val(1)*exp(ld(4)*0.115129255)':c=stereo"
+}
+[ $# -eq 1 ] || die "give exactly one input file (see --help)"
+IN="$1"
+# Use a path even for names that start with a dash or look like protocol URLs.
+[[ "$IN" == /* || "$IN" == ./* ]] || IN="./$IN"
+[ -f "$IN" ] || die "input not found: $IN"
+for tool in ffmpeg ffprobe mkvmerge jq; do
+  command -v "$tool" >/dev/null || die "missing tool: $tool"
+done
+
+IN_DIR=$(dirname -- "$IN")
+IN_BASE=$(basename -- "$IN")
+[ -n "$OUT_DIR" ] || OUT_DIR="$IN_DIR"
+[ -d "$OUT_DIR" ] || die "output folder not found: $OUT_DIR"
+OUT="$OUT_DIR/${IN_BASE%.*} - $LABEL.mkv"
+if [[ -e "$OUT" || -L "$OUT" ]]; then die "output already exists: $OUT"; fi
+
+# ---- inspect the input -----------------------------------------------------------------
+INFO=$(mkvmerge -J "$IN") || die "mkvmerge cannot read the input"
+VID=$(jq -r '[.tracks[] | select(.type=="video")][0].id // empty' <<<"$INFO")
+[ -n "$VID" ] || die "no video track found"
+
+if [ -z "$AUDIO_TRACK" ]; then
+  # Prefer the requested language, then TrueHD (for decoder stereo), then other
+  # lossless codecs, then most channels, then first.
+  AUDIO_TRACK=$(jq -r --arg lang "$LANG_CODE" '
+    [.tracks[] | select(.type=="audio")
+      | select((.properties.language // "und") == $lang or (.properties.language // "und") == "und")
+      | select((.properties.audio_channels // 0) >= 6)
+      | {id, ch: .properties.audio_channels,
+         truehd: (if (.codec | test("TrueHD"; "i")) then 1 else 0 end),
+         lossless: (if (.codec | test("Master Audio|TrueHD|FLAC|PCM"; "i")) then 1 else 0 end),
+         lang: (if (.properties.language // "und") == $lang then 1 else 0 end)}]
+    | sort_by(-.lang, -.truehd, -.lossless, -.ch, .id) | .[0].id // empty' <<<"$INFO")
+  [ -n "$AUDIO_TRACK" ] || die "no surround track (6+ channels) in language '$LANG_CODE'; use --audio-track"
+fi
+jq -e --argjson id "$AUDIO_TRACK" '.tracks[] | select(.id==$id and .type=="audio")' <<<"$INFO" >/dev/null \
+  || die "track $AUDIO_TRACK is not an audio track"
+
+# Position of the source track among the audio tracks = ffmpeg's 0:a:N.
+A_ORD=$(jq -r --argjson id "$AUDIO_TRACK" \
+  '[.tracks[] | select(.type=="audio") | .id] | index($id)' <<<"$INFO")
+SRC_DESC=$(jq -r --argjson id "$AUDIO_TRACK" \
+  '.tracks[] | select(.id==$id) | "\(.codec), \(.properties.audio_channels) ch, \(.properties.language // "und")"' <<<"$INFO")
+LAYOUT=$(ffprobe -v error -select_streams "a:$A_ORD" -show_entries stream=channel_layout -of csv=p=0 "$IN" | head -1)
+
+SRC_CODEC=$(jq -r --argjson id "$AUDIO_TRACK" '.tracks[] | select(.id==$id) | .codec' <<<"$INFO")
+
+# Check whether the TrueHD decoder can provide stereo.
+STUDIO=0
+if [[ "$FOLD" == auto && "$SRC_CODEC" == *TrueHD* ]] && \
+   [ "$(ffprobe -v error -downmix stereo -select_streams "a:$A_ORD" -show_entries stream=channels -of csv=p=0 "$IN" | head -1)" = "2" ]; then
+  STUDIO=1
+fi
+
+LFE_TERM=""
+LFE_DESC="dropped"
+if [ "$LFE" -eq 1 ]; then LFE_TERM="+${LFE_GAIN}*LFE"; LFE_DESC="added at $LFE_GAIN per side"; fi
+if [[ "$REAR_OVERRIDE" == 1 && "$LAYOUT" != 7.1 ]]; then
+  die "--rear and --rear-cross require a 7.1 source"
+fi
+# A mode needs the film's dialogue level: measured in the same pass unless it was given.
+MEASURE_DLG=0
+if [ -n "$CURVE" ] && [ -z "$DIALOGUE" ]; then
+  MEASURE_DLG=1
+  [ "$WC" != 0 ] || die "cannot measure dialogue with --centre 0; give --dialogue-level"
+  case "$LAYOUT" in
+    "5.1(side)"|"5.1"|"7.1") ;;
+    *) die "cannot measure the dialogue level on layout '$LAYOUT'; give --dialogue-level" ;;
+  esac
+fi
+SRC="[0:a:$A_ORD]aformat=sample_fmts=fltp"
+FULL="[1:a:$A_ORD]aformat=sample_fmts=fltp"   # studio mix only: a second, full decode of the same track
+LFE_PAN="pan=stereo|FL=${LFE_GAIN}*LFE|FR=${LFE_GAIN}*LFE"
+CENTRE="pan=stereo|FL=$WC*FC|FR=$WC*FC,ebur128=framelog=quiet[dlg]"
+# Float throughout, with the peak measured in the same pass, so nothing clips before the check.
+PEAK_TAP="astats=measure_overall=Peak_level:measure_perchannel=none"
+if [ "$STUDIO" -eq 1 ]; then
+  METHOD="TrueHD decoder stereo"
+  MIX_TITLE="$MIX_NAME (TrueHD decoder, PCM 16-bit)"
+  case "$LFE$MEASURE_DLG" in
+    00) GRAPH="$SRC,${PEAK_TAP}[out]" ;;
+    10) GRAPH="${SRC}[st];$FULL,${LFE_PAN}[lfe];[st][lfe]amix=inputs=2:normalize=0,${PEAK_TAP}[out]" ;;
+    01) GRAPH="$SRC,${PEAK_TAP}[out];$FULL,$CENTRE" ;;
+    11) GRAPH="${SRC}[st];$FULL,asplit[f1][f2];[f1]${LFE_PAN}[lfe];[st][lfe]amix=inputs=2:normalize=0,${PEAK_TAP}[out];[f2]$CENTRE" ;;
+  esac
+else
+  case "$LAYOUT" in
+    "5.1(side)") SUR_L="$SURROUND*SL"; SUR_R="$SURROUND*SR" ;;
+    "5.1")       SUR_L="$SURROUND*BL"; SUR_R="$SURROUND*BR" ;;
+    "7.1")       SUR_L="$SURROUND*SL+$WRS*BL+$WRO*BR"; SUR_R="$SURROUND*SR+$WRO*BL+$WRS*BR" ;;
+    *) die "channel layout '$LAYOUT' is not handled yet (track $AUDIO_TRACK: $SRC_DESC)" ;;
+  esac
+  if [[ "$FRONT" == 0 && "$WC" == 0 && "$SURROUND" == 0 && "$LFE" == 0 &&
+        ( "$LAYOUT" != 7.1 || ( "$WRS" == 0 && "$WRO" == 0 ) ) ]]; then
+    die "at least one channel in the source layout needs a nonzero weight"
+  fi
+  if [ "$FOLD" = auto ]; then
+    METHOD="weighted stereo downmix"
+    MIX_TITLE="$MIX_NAME (weighted downmix, PCM 16-bit)"
+  else
+    METHOD="$FOLD downmix"
+    MIX_TITLE="$MIX_NAME ($METHOD, PCM 16-bit)"
+  fi
+  MIX="pan=stereo|FL=$FRONT*FL+$WC*FC+${SUR_L}${LFE_TERM}|FR=$FRONT*FR+$WC*FC+${SUR_R}${LFE_TERM}"
+  if [ "$MEASURE_DLG" -eq 1 ]; then
+    GRAPH="$SRC,asplit[a][c];[a]$MIX,${PEAK_TAP}[out];[c]$CENTRE"
+  else
+    GRAPH="$SRC,$MIX,${PEAK_TAP}[out]"
+  fi
+fi
+if [ -n "$CURVE" ]; then
+  MIX_TITLE="${MIX_TITLE%, PCM 16-bit)}, $MODE_LABEL, PCM 16-bit)"
+  MODE_DESC="$MODE_LABEL: lift up to $C_LIFT dB below $C_BOT, untouched to $C_TOP, 2:1 cut for $C_WIDTH dB, held beyond (dB from the dialogue level)"
+else
+  MODE_DESC="off (no dynamic range compression)"
+fi
+if [ "$LFE" -eq 1 ]; then MIX_TITLE="${MIX_TITLE%)}, LFE added)"; fi
+
+# Original audio tracks to keep, in their original order. A stereo track from an earlier build
+# of this script is never carried over, so re-running on its own output replaces it.
+OURS='^Stereo (true mix|levelled) '
+if [ "$KEEP_ALL" -eq 1 ]; then
+  KEEP_IDS=$(jq -r --arg ours "$OURS" '[.tracks[] | select(.type=="audio")
+       | select((.properties.track_name // "") | test($ours) | not) | .id] | join(",")' <<<"$INFO")
+else
+  KEEP_IDS=$(jq -r --arg lang "$LANG_CODE" --argjson src "$AUDIO_TRACK" --arg ours "$OURS" \
+    '[.tracks[] | select(.type=="audio")
+       | select((.properties.track_name // "") | test($ours) | not)
+       | select(.id==$src or (.properties.language // "und") == $lang) | .id] | join(",")' <<<"$INFO")
+fi
+N_SUBS=$(jq -r '[.tracks[] | select(.type=="subtitles")] | length' <<<"$INFO")
+N_ATT=$(jq -r '(.attachments // []) | length' <<<"$INFO")
+IN_SIZE=$(stat -c %s -- "$IN")
+
+log "Input:        $IN"
+log "Source track: mkvmerge ID $AUDIO_TRACK ($SRC_DESC, layout $LAYOUT)"
+log "Stereo track: $METHOD; LFE $LFE_DESC"
+if [ "$FOLD" != auto ]; then
+  gains="front $FRONT, centre $WC, surround $SURROUND"
+  if [ "$LAYOUT" = 7.1 ]; then gains+=", rear $WRS, cross $WRO"; fi
+  log "Mix gains:    $gains"
+fi
+log "Mode:         $MODE_DESC"
+log "Keeping:      video track $VID; original audio tracks $KEEP_IDS"
+[ "$PAD_COPIES" -eq 0 ] || log "Padding:      $PAD_COPIES extra copies of the stereo track at the end (bitrate label for Play Version)"
+log "Dropping:     $N_SUBS subtitle tracks, $N_ATT attachments"
+log "Output:       $OUT"
+
+FREE_OUT=$(df --output=avail -B1 -- "$OUT_DIR" | tail -1)
+# A padding copy is 16-bit stereo at 48 kHz: 192,000 bytes per second.
+PAD_BYTES=$(jq -r --argjson n "$PAD_COPIES" '((.container.properties.duration // 0) / 1e9 * 192000 * $n) | floor' <<<"$INFO")
+[ "$FREE_OUT" -gt $((IN_SIZE + PAD_BYTES + 4*1024*1024*1024)) ] || die "not enough free space in $OUT_DIR"
+
+# ---- playback guard --------------------------------------------------------------------
+MAIN_PID=$$
+TOKEN=""
+if [ "$DRY_RUN" -eq 1 ]; then log "Dry run: nothing written."; exit 0; fi
+
+if [ "$PAUSE_FOR_PLAYBACK" -eq 1 ]; then
+  for tool in curl docker pgrep ps; do
+    command -v "$tool" >/dev/null || die "missing tool for --pause-for-plex: $tool"
+  done
+  [[ "$POLL_S" =~ ^[1-9][0-9]*$ ]] || die "PSL_POLL_S must be a positive integer"
+  TOKEN=$(docker exec "$PLEX_CONTAINER" sh -c \
+    'grep -o "PlexOnlineToken=\"[^\"]*\"" "/config/Library/Application Support/Plex Media Server/Preferences.xml"' \
+    2>/dev/null | head -1 | cut -d'"' -f2) || true
+  [ -n "$TOKEN" ] || die "cannot read the Plex token from container '$PLEX_CONTAINER'"
+  log "Playback guard: build pauses while anything plays on Plex (checked every ${POLL_S}s)"
+fi
+
+playing_now() {
+  # Keep the token out of URLs, process arguments and proxy requests.
+  local sessions
+  sessions=$(curl -q -fsS --noproxy '*' --max-time 5 --header @- \
+    http://127.0.0.1:32400/status/sessions <<<"X-Plex-Token: $TOKEN") || return 1
+  grep -c '<Player' <<<"$sessions" || true
+}
+
+heavy_pids() {
+  # ffmpeg/ffprobe/mkvmerge processes descended from this build, excluding the guard itself.
+  local frontier="$MAIN_PID" next all="" p c
+  while [ -n "$frontier" ]; do
+    next=""
+    for p in $frontier; do
+      for c in $(pgrep -P "$p" || true); do
+        [ "$c" = "$GUARD_SELF" ] && continue
+        next="$next $c"; all="$all $c"
+      done
+    done
+    frontier="$next"
+  done
+  for p in $all; do
+    case "$(ps -o comm= -p "$p" 2>/dev/null)" in ffmpeg|ffprobe|mkvmerge) echo "$p" ;; esac
+  done
+}
+
+signal_heavy() { local p; for p in $(heavy_pids); do kill "-$1" "$p" 2>/dev/null || true; done; }
+
+guard_loop() {
+  GUARD_SELF=$BASHPID
+  GUARD_PAUSED=0
+  trap 'if [ "$GUARD_PAUSED" -eq 1 ]; then signal_heavy CONT; fi; exit 0' TERM INT
+  set +e
+  while :; do
+    if ! n=$(playing_now); then
+      log "Warning: cannot check Plex playback; continuing without pausing"
+      n=0
+    fi
+    if [ "${n:-0}" -gt 0 ]; then
+      if [ "$GUARD_PAUSED" -eq 0 ]; then log "    paused: $n playback session(s) on Plex"; GUARD_PAUSED=1; fi
+      signal_heavy STOP          # repeated each poll so a newly started step is frozen too
+    elif [ "$GUARD_PAUSED" -eq 1 ]; then
+      signal_heavy CONT
+      log "    resumed: nothing playing"
+      GUARD_PAUSED=0
+    fi
+    sleep "$POLL_S" & wait $!
+  done
+}
+
+WORK=$(mktemp -d "$WORK_BASE/stereo-lossless.XXXXXX")
+BUILD_DIR=""
+GUARD_PID=""
+GUARD_SELF=""
+cleanup() {
+  if [ -n "$GUARD_PID" ]; then kill "$GUARD_PID" 2>/dev/null || true; wait "$GUARD_PID" 2>/dev/null || true; fi
+  rm -rf -- "$WORK"
+  if [ -n "$BUILD_DIR" ]; then rm -rf -- "$BUILD_DIR"; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# Keep unfinished output private and on the destination filesystem for the final rename.
+BUILD_DIR=$(mktemp -d -- "$OUT_DIR/.stereo-lossless.XXXXXX")
+PART="$BUILD_DIR/output.building"
+
+if [ "$PAUSE_FOR_PLAYBACK" -eq 1 ]; then
+  guard_loop &
+  GUARD_PID=$!
+fi
+
+# ---- 1. make the stereo track -----------------------------------------------------------
+log "Step 1/4: making the stereo track ($METHOD)"
+IN_ARGS=(-i "$IN")
+if [ "$STUDIO" -eq 1 ]; then
+  IN_ARGS=(-downmix stereo -i "$IN")
+  if [ "$LFE" -eq 1 ] || [ "$MEASURE_DLG" -eq 1 ]; then IN_ARGS+=(-i "$IN"); fi
+fi
+DLG_ARGS=()
+if [ "$MEASURE_DLG" -eq 1 ]; then DLG_ARGS=(-map "[dlg]" -f null -); fi
+nice -n 5 ffmpeg -nostdin -hide_banner -nostats -y "${IN_ARGS[@]}" \
+  -filter_complex "$GRAPH" -map "[out]" -map_chapters -1 -map_metadata -1 \
+  -c:a pcm_f32le -f matroska "$WORK/mix.mka" "${DLG_ARGS[@]}" >"$WORK/render.log" 2>&1 \
+  || { tail -20 "$WORK/render.log" >&2; die "audio render failed"; }
+PEAK=$(grep -o 'Peak level dB: .*' "$WORK/render.log" | tail -1 | cut -d' ' -f4 || true)
+[ -n "$PEAK" ] || die "could not read the peak level of the stereo track"
+if [ -n "$CURVE" ]; then
+  if [ "$MEASURE_DLG" -eq 1 ]; then
+    DIALOGUE=$(grep -o ' I: .*LUFS' "$WORK/render.log" | tail -1 | awk '{print $2}' || true)
+    awk -v d="$DIALOGUE" 'BEGIN{exit !(d != "" && d+0 > -50)}' \
+      || die "could not measure a dialogue level (centre channel: ${DIALOGUE:-nothing} LUFS); give --dialogue-level"
+    log "    dialogue level $DIALOGUE LUFS (centre channel as it sits in the mix)"
+  else
+    log "    dialogue level $DIALOGUE LUFS (given)"
+  fi
+  log "    applying $MODE_LABEL (peak before it: ${PEAK} dBFS)"
+  nice -n 5 ffmpeg -nostdin -hide_banner -nostats -y -i "$WORK/mix.mka" \
+    -af "aformat=sample_rates=48000:channel_layouts=stereo,$(mode_graph "$DIALOGUE"),$PEAK_TAP" -c:a pcm_f32le -f matroska "$WORK/mode.mka" \
+    >"$WORK/mode.log" 2>&1 || { tail -20 "$WORK/mode.log" >&2; die "applying the mode failed"; }
+  mv -f -- "$WORK/mode.mka" "$WORK/mix.mka"
+  PEAK=$(grep -o 'Peak level dB: .*' "$WORK/mode.log" | tail -1 | cut -d' ' -f4 || true)
+  [ -n "$PEAK" ] || die "could not read the peak level after the mode"
+fi
+# One fixed volume change for the whole film, and only when it would otherwise clip.
+TURN_DOWN=$(awk -v p="$PEAK" -v c="$PEAK_CEILING_DB" 'BEGIN{ if (p ~ /inf/ || p+0 <= c+0) print 0; else printf "%.2f", p-c }')
+VOL=""
+if [ "$TURN_DOWN" = "0" ]; then
+  log "    peak ${PEAK} dBFS: no volume change"
+else
+  VOL="volume=-${TURN_DOWN}dB,"
+  log "    peak ${PEAK} dBFS would clip: whole film turned down ${TURN_DOWN} dB"
+fi
+nice -n 5 ffmpeg -nostdin -hide_banner -nostats -y -i "$WORK/mix.mka" \
+  -af "${VOL}aresample=48000:osf=s16:dither_method=triangular" -c:a pcm_s16le -f matroska "$WORK/stereo.mka" \
+  >"$WORK/convert.log" 2>&1 || { tail -20 "$WORK/convert.log" >&2; die "16-bit conversion failed"; }
+rm -f -- "$WORK/mix.mka"
+
+# ---- 2. assemble ----------------------------------------------------------------------
+log "Step 2/4: assembling the new file (video and original audio are copied untouched)"
+ORDER="0:$VID,1:0"
+FLAGS=()
+IFS=',' read -r -a KEEP_ARR <<<"$KEEP_IDS"
+for id in "${KEEP_ARR[@]}"; do
+  ORDER="$ORDER,0:$id"
+  FLAGS+=(--default-track-flag "$id:no")
+done
+# Padding copies go last, so the track list above them is the same as in an unpadded build.
+PADS=()
+for ((i = 1; i <= PAD_COPIES; i++)); do
+  PADS+=(--language "0:$LANG_CODE" --track-name "0:$MIX_NAME padding copy (same sound as the first track)"
+         --default-track-flag 0:no --no-chapters --no-global-tags "$WORK/stereo.mka")
+  ORDER="$ORDER,$((i + 1)):0"
+done
+set +e
+nice -n 5 mkvmerge --quiet -o "$PART" \
+  --video-tracks "$VID" --audio-tracks "$KEEP_IDS" --no-subtitles --no-attachments \
+  "${FLAGS[@]}" "$IN" \
+  --language "0:$LANG_CODE" --track-name "0:$MIX_TITLE" \
+  --default-track-flag 0:yes --no-chapters --no-global-tags "$WORK/stereo.mka" \
+  "${PADS[@]}" \
+  --track-order "$ORDER" >"$WORK/mkvmerge.log" 2>&1
+RC=$?
+set -e
+if [ "$RC" -ge 2 ]; then tail -20 "$WORK/mkvmerge.log" >&2; die "mkvmerge failed"; fi
+[ "$RC" -eq 0 ] || { log "mkvmerge warnings:"; sed 's/^/    /' "$WORK/mkvmerge.log"; }
+
+# ---- 3. verify -------------------------------------------------------------------------
+log "Step 3/4: checking the result"
+fail() { echo "CHECK FAILED: $*" >&2; exit 2; }
+
+OUT_STREAMS=$(ffprobe -v error -show_entries stream=index,codec_type,codec_name,channels:stream_disposition=default -of json "$PART")
+A1=$(jq -r '[.streams[] | select(.codec_type=="audio")][0] | "\(.codec_name) \(.channels) \(.disposition.default)"' <<<"$OUT_STREAMS")
+[ "$A1" = "pcm_s16le 2 1" ] || fail "first audio track is '$A1', expected 'pcm_s16le 2 1'"
+[ "$(jq -r '[.streams[] | select(.codec_type=="subtitle")] | length' <<<"$OUT_STREAMS")" -eq 0 ] || fail "subtitle tracks present"
+[ "$(jq -r '[.streams[] | select(.codec_type=="audio" and .disposition.default==1)] | length' <<<"$OUT_STREAMS")" -eq 1 ] || fail "more than one default audio track"
+
+# One pass over the output: video packet count and end, stereo-track end, worst packing gap.
+SCAN=$(ffprobe -v error -show_entries packet=stream_index,pts_time -of csv=p=0 "$PART" |
+  awk -F, '$1==0{v=$2;nv++;if($2+0>ve)ve=$2+0} $1==1{if(nv){d=$2-v;if(d<0)d=-d;if(d>m)m=d}; last=$2}
+           END{printf "%d %.3f %.3f %.3f\n", nv, m, last, ve}')
+read -r NV_OUT GAP A_END V_END <<<"$SCAN"
+awk -v g="$GAP" -v max="$MAX_GAP_S" 'BEGIN{exit !(g<=max)}' || fail "audio and video are packed ${GAP}s apart (limit ${MAX_GAP_S}s)"
+# Measured against the picture, not the container: a dropped dub can outlast the film.
+awk -v a="$A_END" -v b="$V_END" 'BEGIN{exit !(a>b-2)}' || fail "stereo track ends at ${A_END}s, picture at ${V_END}s"
+
+# JSON, not csv: Dolby Vision side data makes csv print the count as "N,".
+NV_IN=$(ffprobe -v error -select_streams "v:0" -count_packets -show_entries stream=nb_read_packets -of json "$IN" | jq -r '.streams[0].nb_read_packets')
+[ "$NV_IN" = "$NV_OUT" ] || fail "video packets differ: input $NV_IN, output $NV_OUT"
+log "    video packets $NV_OUT (matches input), worst packing gap ${GAP}s, picture ends ${V_END}s"
+
+# ---- 4. publish ------------------------------------------------------------------------
+log "Step 4/4: publishing"
+mv -nT -- "$PART" "$OUT"
+[ ! -e "$PART" ] || die "output already exists: $OUT"
+log "Done: $OUT ($(du -h -- "$OUT" | cut -f1))"
+log "Plex needs a scan of this folder before the new version appears."
