@@ -41,10 +41,17 @@ Replace the example path with your film. Preview the selected tracks, mode and o
 ./mkv-stereo-downmix --mode standard "Film (2025).mkv"
 ```
 
-This writes `Film (2025) - Stereo Lossless.mkv` beside the original. It won't overwrite an existing file. To compare modes, give each copy a different label:
+This writes `Film (2025) - Stereo Lossless.mkv` beside the original. The script never overwrites an existing file.
+
+You don't need to keep both files. Once you've checked playback and audio sync, you can delete the original if you don't need any of the omitted tracks, subtitles or attachments.
+
+**The new MKV keeps the original surround track without re-encoding it.** You can run the script on that file at any time with different downmix or compression settings to find the sound you prefer. Each run builds a fresh stereo mix from the surround audio, not from the previous stereo mix.
+
+For example, try `light` on the file you just created:
 
 ```sh
-./mkv-stereo-downmix --mode light --label "Stereo Light" "Film (2025).mkv"
+./mkv-stereo-downmix --mode light --label "Light" \
+  "Film (2025) - Stereo Lossless.mkv"
 ```
 
 ## Which mode should I use?
@@ -149,7 +156,7 @@ To compare just the surround level, use `--fold custom` for both copies, includi
 
 ### Where the default weights come from
 
-The default manual weights, used for sources such as **DTS-HD MA**, come from comparing the stereo decoder output with the surround channels in excerpts from 16 TrueHD films. The front, centre and surround balance was consistent across most of them. Rear-channel mixes varied, so the script uses the most common pattern we measured rather than claiming one universal standard.
+The default manual weights, used for sources such as **DTS-HD MA**, come from comparing the stereo decoder output with the surround channels in excerpts from 16 TrueHD films. The front, centre and surround balance was consistent across most of them. Rear-channel mixes varied, so the script uses the most common pattern in those samples.
 
 For `5.1` and `5.1(side)`, the left speaker gets the left front, the left surround and a share of the centre. The right speaker gets the mirror image. The centre feeds both speakers equally, placing dialogue in the middle. For `7.1`, each rear also feeds both speakers, more strongly on its own side.
 
@@ -178,9 +185,9 @@ The goal was to send a predictable stereo mix to two speakers without asking Ple
 
 [Samsung's 2022 TV specifications](https://developer.samsung.com/smarttv/develop/specifications/media-specifications/2022-tv-video-specifications.html) list DTS audio as unsupported. In one test, Plex Media Server converted DTS-HD MA 5.1 to **AAC 5.1 at 774 kbps**, leaving the TV to make stereo.
 
-In separate Direct Stream tests, stereo PCM and 448 kbps AC-3 were delivered as **stereo AAC at approximately 258 kbps**. These results reflect the Plex client and server combination we tested. They don't establish a bitrate limit for the TV or the audio formats.
+In separate Direct Stream tests, stereo PCM and 448 kbps AC-3 were delivered as **stereo AAC at approximately 258 kbps**. These results apply to the tested Plex client and server combination. They don't establish a bitrate limit for the TV or the audio formats.
 
-On the two-speaker setup, dialogue sounded buried and action scenes were loud. The TV might tune its downmix for its own speakers, but we couldn't verify its channel weights or processing. Sending stereo removes that unknown without assuming it was the only cause.
+On the two-speaker setup, dialogue sounded buried and action scenes were loud. The TV might tune its downmix for its own speakers, but the tests didn't establish which channel weights or processing it used. Sending stereo removes that unknown without assuming it was the only cause.
 
 ### Playback tests
 
@@ -192,7 +199,7 @@ The tests kept the same video and MKV container and changed the audio format, tr
 | 24-bit PCM | Converted to AAC | Looped, then format error |
 | 16-bit PCM | Direct Play | In sync, fast seeking |
 
-The FLAC lag persisted after rebuilding the clip with matching audio and video start times. **FLAC and PCM can reproduce exactly the same samples at the same bit depth.** FLAC compresses them losslessly; PCM stores them uncompressed. We chose 16-bit PCM for playback compatibility, not because it sounds better than FLAC.
+The FLAC lag persisted after rebuilding the clip with matching audio and video start times. **FLAC and PCM can reproduce exactly the same samples at the same bit depth.** FLAC compresses them losslessly; PCM stores them uncompressed. The script uses 16-bit PCM for playback compatibility, not because it sounds better than FLAC.
 
 Track order mattered too. With **16-bit PCM first**, the original DTS track could stay in the file. Adding Blu-ray image subtitles (PGS) triggered AAC conversion even with no subtitle selected or marked as default. Removing them restored Direct Play. The script omits all embedded subtitles rather than assuming other subtitle formats will work.
 
@@ -208,7 +215,7 @@ Before giving the copy its final name, the script checks the default stereo trac
 
 ## Using the copy with Plex
 
-Scan the library after conversion. If Plex groups both files under one film, use **Play Version** to pick the copy. Select the stereo PCM track and check the Plex dashboard during playback. Look for **Direct Play** rather than an audio transcode to AAC. Other clients may still transcode the video or PCM audio.
+To check whether the stereo PCM track plays without conversion, look for **Direct Play** in the Plex dashboard during playback. Some clients may still transcode the video or audio.
 
 ### Optional: Plex playback monitoring
 
